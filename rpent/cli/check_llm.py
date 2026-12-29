@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 
+from rpent.planner.base import REASONING_EFFORTS
 from rpent.planner.check import (
     CHECK_PLANNERS,
     DEFAULT_TIMEOUT_S,
@@ -77,6 +78,16 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--reasoning-effort",
+        choices=REASONING_EFFORTS,
+        help="OpenAI Chat reasoning effort. Omitted unless specified.",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        help="API output limit. Required for Anthropic Messages, otherwise omitted by default.",
+    )
+    parser.add_argument(
         "--timeout-s",
         type=int,
         default=None,
@@ -111,8 +122,9 @@ def _remediation(result: LlmCheckResult) -> str:
     )
     hints = {
         STATUS_MISSING_CONFIG: (
-            "Pass --model with a provider prefix, e.g. "
-            "--model anthropic:claude-opus-4-8."
+            ""
+            if result.model and ":" in result.model and not result.model.startswith(":")
+            else "Pass --model with a provider prefix, e.g. --model openai:gpt-5.5."
         ),
         STATUS_UNSUPPORTED_PROVIDER: (
             "Use a provider RPent installs: anthropic:, google:, openai:, "
@@ -200,6 +212,8 @@ def main() -> int:
             model=args.model,
             base_url=args.base_url,
             timeout_s=args.timeout_s,
+            reasoning_effort=args.reasoning_effort,
+            max_tokens=args.max_tokens,
         )
     )
     if args.as_json:

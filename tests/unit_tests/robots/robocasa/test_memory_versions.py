@@ -108,6 +108,7 @@ def test_resolution_failure_does_not_use_another_revision(tmp_path, hub):
 def args_for(tmp_path, **overrides):
     values = {
         "task_name": "OpenDrawer",
+        "layout_and_style_ids": None,
         "split": "target",
         "seed": 1,
         "output_dir": tmp_path / "run",

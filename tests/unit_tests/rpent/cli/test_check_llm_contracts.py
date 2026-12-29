@@ -76,6 +76,10 @@ def test_cli_forwards_every_flag_to_the_shared_check(
         "https://gateway.example",
         "--timeout-s",
         "7",
+        "--reasoning-effort",
+        "medium",
+        "--max-tokens",
+        "123",
     )
 
     assert exit_code == 0
@@ -84,6 +88,8 @@ def test_cli_forwards_every_flag_to_the_shared_check(
     assert request.model == "anthropic:m"
     assert request.base_url == "https://gateway.example"
     assert request.timeout_s == 7
+    assert request.max_tokens == 123
+    assert request.reasoning_effort == "medium"
 
 
 def test_cli_defaults_match_the_run_cli(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -100,6 +106,8 @@ def test_cli_defaults_match_the_run_cli(monkeypatch: pytest.MonkeyPatch) -> None
     assert request.base_url is None
     # Deliberately unset so the check applies its own short default.
     assert request.timeout_s is None
+    assert request.max_tokens is None
+    assert request.reasoning_effort is None
 
 
 def test_cli_exits_zero_on_success_and_one_on_any_failure(
@@ -167,6 +175,16 @@ def test_cli_failure_report_carries_status_detail_and_a_hint(
     assert "ANTHROPIC_API_KEY (not set)" in out
     # Remediation prose is rendered by the CLI, not the shared layer.
     assert "Set ANTHROPIC_API_KEY" in out
+
+
+@pytest.mark.parametrize("flags", [[], ["--max-tokens", "0"]])
+def test_invalid_output_limit_does_not_suggest_a_model_prefix(monkeypatch, capsys, flags):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "offline-key")
+    monkeypatch.setattr("rpent.planner.check._run_api_probe", pytest.fail)
+    assert _run(monkeypatch, "--model", "anthropic:m", *flags) == 1
+    out = capsys.readouterr().out
+    assert "--max-tokens" in out
+    assert "provider prefix" not in out
 
 
 def test_remediation_without_metadata_uses_backend_configuration() -> None:

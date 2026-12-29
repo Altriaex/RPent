@@ -55,7 +55,7 @@ logger = get_logger("check")
 
 #: The backend replied. Everything else is a failure.
 STATUS_OK = "ok"
-#: No model id, or an ``api`` model id without a ``provider:`` prefix.
+#: Missing or invalid planner, model, or request configuration.
 STATUS_MISSING_CONFIG = "missing_config"
 #: The provider prefix is not one pydantic-ai can resolve.
 STATUS_UNSUPPORTED_PROVIDER = "unsupported_provider"
@@ -129,11 +129,7 @@ _CLI_LOGIN_FILES = {
 #: the secret, so it does not prompt for the Keychain password.
 _KEYCHAIN_SERVICES = {"claude_code": "Claude Code-credentials"}
 
-#: The smallest prompt that still proves the model answered.
-PROBE_PROMPT = "Reply with the single word: ok"
-
-#: Output cap for the probe. Large enough for a word, small enough to be free.
-PROBE_MAX_TOKENS = 2048
+PROBE_PROMPT = "Please confirm that the connection is working."
 
 #: Advisory only: names the env var in an error before pydantic-ai is asked to
 #: resolve it. An unmapped prefix skips the pre-flight and falls through to
@@ -187,12 +183,16 @@ class LlmCheckRequest:
             optional for external agent backends.
         base_url: Base URL override for the ``api`` backend.
         timeout_s: Wall-clock cap. Defaults per backend when ``None``.
+        max_tokens: Explicit API output limit, required by Anthropic models.
+        reasoning_effort: Reasoning effort for OpenAI Chat API checks.
     """
 
     planner: str = "api"
     model: str | None = None
     base_url: str | None = None
     timeout_s: int | None = None
+    max_tokens: int | None = None
+    reasoning_effort: str | None = None
 
     def resolved_timeout_s(self) -> int:
         """Return the effective timeout, applying the per-backend default."""
@@ -511,15 +511,21 @@ def _check_api(request: LlmCheckRequest) -> LlmCheckResult:
         )
 
     try:
-        from pydantic_ai import Agent, ModelSettings
+        from pydantic_ai import Agent
         from pydantic_ai.exceptions import ModelHTTPError, UserError
 
-        from rpent.planner.base import build_api_model
+        from rpent.planner.api_loop import build_request_settings
+        from rpent.planner.base import _validate_max_tokens, build_api_model
     except ImportError as exc:
         return _result(STATUS_SDK_ERROR, detail=_describe(exc))
 
     try:
         api_model = build_api_model(model, request.base_url)
+        settings = build_request_settings(
+            api_model,
+            _validate_max_tokens(request.max_tokens),
+            request.reasoning_effort,
+        )
     except UserError as exc:
         return _result(_classify_user_error(exc), detail=_describe(exc))
     except ValueError as exc:
@@ -536,7 +542,7 @@ def _check_api(request: LlmCheckRequest) -> LlmCheckResult:
     try:
         reply = asyncio.run(
             asyncio.wait_for(
-                _run_api_probe(Agent, ModelSettings, api_model),
+                _run_api_probe(Agent, settings, api_model),
                 timeout=timeout_s,
             )
         )
@@ -571,12 +577,12 @@ def _check_api(request: LlmCheckRequest) -> LlmCheckResult:
     return _result(STATUS_OK, reply=reply.strip(), latency_s=latency_s)
 
 
-async def _run_api_probe(agent_cls: Any, settings_cls: Any, api_model: Any) -> str:
+async def _run_api_probe(agent_cls: Any, settings: dict[str, Any], api_model: Any) -> str:
     """Run the minimal tool-free pydantic-ai request and return its text."""
     agent = agent_cls(api_model)
     result = await agent.run(
         PROBE_PROMPT,
-        model_settings=settings_cls(max_tokens=PROBE_MAX_TOKENS),
+        model_settings=settings,
     )
     return str(result.output or "")
 

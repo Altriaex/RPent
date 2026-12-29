@@ -16,8 +16,10 @@
 
 import base64
 import json
+import struct
 
 import pytest
+import zstandard
 
 from rpent.session import EnvState, Payload
 from rpent.session.codex_capture import import_codex_trace
@@ -449,6 +451,48 @@ def test_import_does_not_match_rpent_tools_by_name_or_arguments(state, native_tr
     assert stats["unmatched_mcp_calls"] == 1 and stats["unlinked_tool_calls"] == 1
     assert [call.tool_call_id for call in state.tool_call_records()] == [tool_id]
     assert state.get_tool_call(tool_id).origin == "unknown"
+
+
+@pytest.mark.parametrize("damage", [None, "kind", "id", "parts", "outside_bundle"])
+def test_import_shard_parts_by_id_within_bundle(state, tmp_path, damage):
+    root, _, event = make_trace(tmp_path / "bundle", schema_version=3)
+
+    def record(key, value):
+        data = json.dumps(value).encode()
+        return struct.pack("<HQ", len(key), len(data)) + key + data
+
+    with zstandard.open(root / "payloads/000001.zst", "wb") as stream:
+        stream.write(record(b"raw_payload:1", ['{"input":[', ",", "]}"]))
+    shard = root / "payloads/000002.zst"
+    with zstandard.open(shard, "wb") as stream:
+        stream.write(record(b"raw_payload:2", "second"))
+        stream.write(record(b"raw_payload:3", "first"))
+    reference = {
+        "kind": {"type": "inference_request"},
+        "raw_payload_id": "raw_payload:1",
+        "shard": 1,
+        "parts": [
+            {"kind": {"type": "content_value"}, "raw_payload_id": key, "shard": 2}
+            for key in ("raw_payload:3", "raw_payload:2")
+        ],
+    }
+    if damage == "outside_bundle":
+        shard.symlink_to(shard.rename(tmp_path / "outside.zst"))
+    elif damage == "id":
+        reference["parts"][0]["raw_payload_id"] = "raw_payload:4"
+    elif damage == "kind":
+        reference["kind"]["type"] = "tool_result"
+    elif damage == "parts":
+        reference["parts"].pop()
+    event("inference_started", inference_call_id="i1", request_payload=reference)
+    stats = import_codex_trace(state, root)
+    (planner,) = state.planner_records()
+    if damage:
+        assert len(stats["errors"]) == 1
+        assert planner.request.missing[""].reason == "capture_failed"
+    else:
+        assert not stats["errors"]
+        assert planner.request.data == {"input": ["first", "second"]}
 
 
 @pytest.mark.parametrize("damage", ["missing", "invalid_json", "outside_bundle"])

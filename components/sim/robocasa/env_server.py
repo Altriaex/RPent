@@ -16,9 +16,11 @@
 
 import argparse
 import inspect
+import json
 import os
 import re
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -37,7 +39,37 @@ DEFAULT_CAMS = [
 ]
 
 
-def _split_kwargs(split):
+def parse_layout_and_style_ids(raw: str) -> list[list[int]]:
+    """Parse an ordered, nonempty set of kitchen layout and style pairs."""
+    pairs = json.loads(raw)
+    if not isinstance(pairs, list) or not pairs:
+        raise argparse.ArgumentTypeError("expected a nonempty JSON list of kitchen pairs")
+    unique = []
+    for pair in pairs:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(type(value) is not int for value in pair)
+        ):
+            raise argparse.ArgumentTypeError(f"expected two integer IDs, got {pair!r}")
+        if pair not in unique:
+            unique.append(pair)
+    return unique
+
+
+def _split_kwargs(split, layout_and_style_ids=None):
+    """Apply a kitchen subset while preserving the native object split."""
+    kwargs = _default_split_kwargs(split)
+    if layout_and_style_ids is not None:
+        kwargs.update(
+            layout_ids=None,
+            style_ids=None,
+            layout_and_style_ids=[tuple(pair) for pair in layout_and_style_ids],
+        )
+    return kwargs
+
+
+def _default_split_kwargs(split):
     """Replicate robocasa.utils.env_utils.create_env's split -> layout logic."""
     if split == "target":
         return {
@@ -87,7 +119,15 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
         camera_w=256,
         cameras=None,
         use_camera_obs=False,
-    ):
+        layout_and_style_ids: list[list[int]] | None = None,
+        scene_log_path: Path | None = None,
+    ) -> None:
+        """Limit kitchen sampling to the supplied pairs and log each successful reset.
+
+        Args:
+            layout_and_style_ids: Layout and style pairs overriding split defaults.
+            scene_log_path: Destination for reset metadata, including warm-up resets.
+        """
         super().__init__()
         import robocasa  # noqa: F401 — registers robocasa envs
         import robosuite
@@ -96,6 +136,8 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
         self.task_name = task_name
         self.split = split
         self.seed = seed
+        self._scene_log_path = scene_log_path
+        self._reset_seq = 0
         self.cameras = list(cameras) if cameras else list(DEFAULT_CAMS)
         self.camera_h, self.camera_w = camera_h, camera_w
 
@@ -116,7 +158,7 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
             use_camera_obs=use_camera_obs,  # off -> no per-step render (EGL-safe OSC loops)
             camera_depths=False,  # depth rendered on demand
             seed=seed,
-            **_split_kwargs(split),
+            **_split_kwargs(split, layout_and_style_ids),
         )
         self.env = robosuite.make(**env_kwargs)
         self._meta = {
@@ -126,6 +168,8 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
             "camera_h": self.camera_h,
             "camera_w": self.camera_w,
         }
+        if layout_and_style_ids is not None:
+            self._meta["layout_and_style_ids"] = layout_and_style_ids
 
     def _register_rpc(self):
         """Register all RPC methods."""
@@ -242,7 +286,19 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
                 self.env.seed = sd
             if hasattr(self.env, "rng"):
                 self.env.rng = np.random.default_rng(sd)
-        return self.env.reset()
+        obs = self.env.reset()
+        if self._scene_log_path is not None:
+            scene = {
+                "reset_seq": self._reset_seq,
+                "layout_id": int(self.env.layout_id),
+                "style_id": int(self.env.style_id),
+                "task_language": self.get_task_language(),
+            }
+            with self._scene_log_path.open("a", encoding="utf-8") as log:
+                log.write(json.dumps(scene, ensure_ascii=False) + "\n")
+                log.flush()
+            self._reset_seq += 1
+        return obs
 
     def step(self, flat_action):
         """flat_action: np.ndarray[12] = [eef_pos(3), eef_rot(3), gripper(1),
@@ -470,6 +526,8 @@ def main():
     )
     p.add_argument("--task-name", default="OpenDrawer")
     p.add_argument("--split", default="target")
+    p.add_argument("--layout-and-style-ids", type=parse_layout_and_style_ids)
+    p.add_argument("--scene-log-path", type=Path)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
 
@@ -504,6 +562,8 @@ def main():
     facade = RoboCasaEnvFacade(
         args.task_name,
         split=args.split,
+        layout_and_style_ids=args.layout_and_style_ids,
+        scene_log_path=args.scene_log_path,
         seed=args.seed,
     )
     facade.serve(

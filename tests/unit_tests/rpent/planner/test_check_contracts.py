@@ -233,7 +233,8 @@ def test_api_google_credentials_match_sdk_precedence(
     gemini_key: str | None,
     expected_env: str,
 ) -> None:
-    async def reply(agent_cls, settings_cls, model) -> str:
+    async def reply(agent_cls, settings, model) -> str:
+        assert settings == {}
         assert model.client._api_client.api_key == SENTINEL_KEY
         await model.client.aio.aclose()
         model.client.close()
@@ -257,12 +258,34 @@ def test_api_google_credentials_match_sdk_precedence(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("effort", [None, "low", "medium", "xhigh", "high"])
+def test_qwen_check_forwards_only_explicit_effort_without_implicit_limit(monkeypatch, effort):
+    monkeypatch.setenv("OPENAI_API_KEY", SENTINEL_KEY)
+
+    async def reply(agent_cls, settings, model):
+        assert settings == ({} if effort is None else {"openai_reasoning_effort": effort})
+        assert model.profile["openai_chat_supports_multiple_system_messages"] is False
+        return "ok"
+
+    monkeypatch.setattr(check_mod, "_run_api_probe", reply)
+    request = LlmCheckRequest(
+        model="openai-chat:Qwen3.8-Flash-Next", reasoning_effort=effort
+    )
+    assert check_llm(request).ok
+
+
 def test_api_success_reports_reply_and_latency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", SENTINEL_KEY)
-    _patch_model(monkeypatch, _reply_model("ok"))
+    def respond(messages, info):
+        assert messages[0].parts[0].content == "Please confirm that the connection is working."
+        assert {"max_tokens", "max_completion_tokens", "parallel_tool_calls"}.isdisjoint(
+            info.model_settings or {}
+        )
+        return ModelResponse(parts=[TextPart("ok")])
 
+    _patch_model(monkeypatch, FunctionModel(respond))
     result = check_llm(LlmCheckRequest(planner="api", model="anthropic:m"))
 
     assert result.ok is True

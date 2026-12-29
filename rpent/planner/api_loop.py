@@ -72,6 +72,9 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 from pydantic_ai.models import Model, ModelRequestContext
+from pydantic_ai.models.anthropic import AnthropicModel
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.profiles.openai import OPENAI_REASONING_EFFORT_MAP
 from pydantic_ai.result import FinalResult
 from pydantic_ai.run import AgentRun, AgentRunResult
 from pydantic_ai_harness.compaction import (
@@ -98,6 +101,7 @@ from rpent.planner.base import (
     Planner,
     PlannerCancellation,
     PlannerResult,
+    _validate_max_tokens,
     _wait_for_cleanup,
     cancel_and_wait,
     execute_tool,
@@ -133,7 +137,7 @@ class ApiAgentLoop(Planner):
         *,
         model: Model,
         dashboard_events: DashboardEventSink,
-        max_tokens: int = 8192,
+        max_tokens: int | None = None,
         context_window: int | None = None,
         reasoning_effort: str = "none",
         no_images: bool = False,
@@ -142,13 +146,14 @@ class ApiAgentLoop(Planner):
     ) -> None:
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
-        if max_tokens < 1 or timeout_s <= 0:
-            raise ValueError("max_tokens and timeout_s must be positive")
+        if timeout_s <= 0:
+            raise ValueError("timeout_s must be positive")
         if context_window is not None and context_window < 1:
             raise ValueError("context_window must be positive")
         self.model = model
         self.dashboard_events = dashboard_events
-        self.max_tokens = max_tokens
+        self.max_tokens = _validate_max_tokens(max_tokens)
+        self._settings = build_model_settings(model, self.max_tokens, reasoning_effort)
         self.context_window = context_window
         self.reasoning_effort = reasoning_effort
         self.no_images = no_images
@@ -223,15 +228,14 @@ class ApiAgentLoop(Planner):
             end_strategy="early",
             # Finish refusals consume tool budget too.
             retries={"output": max_turns},
-            model_settings=build_model_settings(
-                self.model, self.max_tokens, self.reasoning_effort
-            ),
+            model_settings=self._settings,
             capabilities=[
                 # Enforce the tool-call budget before compaction can summarize.
                 session,
                 _build_compaction(
                     self.model,
                     max_tokens=self.max_tokens,
+                    reasoning_effort=self.reasoning_effort,
                     context_window=self.context_window,
                 ),
                 ReportContextUsage(
@@ -303,46 +307,45 @@ class ApiAgentLoop(Planner):
         )
 
 
+def build_request_settings(
+    model: Model, max_tokens: int | None, reasoning_effort: str | None
+) -> ModelSettings:
+    """Apply explicit output settings to tool-free and planner requests."""
+    settings = ModelSettings()
+    if max_tokens is not None:
+        settings["max_tokens"] = max_tokens
+    elif isinstance(model, AnthropicModel):
+        raise ValueError("AnthropicModel requires an explicit positive --max-tokens")
+    if isinstance(model, OpenAIChatModel) and reasoning_effort is not None:
+        settings["openai_reasoning_effort"] = OPENAI_REASONING_EFFORT_MAP.get(
+            reasoning_effort, reasoning_effort
+        )
+    return settings
+
+
 def build_model_settings(
-    model: Model, max_tokens: int, reasoning_effort: str | None = None
+    model: Model, max_tokens: int | None, reasoning_effort: str | None = None
 ) -> ModelSettings:
     """Enable parallel tool requests and preserve Anthropic prompt caching."""
-    from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
-    from pydantic_ai.profiles.openai import OPENAI_REASONING_EFFORT_MAP
-
+    settings = build_request_settings(model, max_tokens, reasoning_effort)
+    settings["parallel_tool_calls"] = True
     if isinstance(model, AnthropicModel):
-        return AnthropicModelSettings(
-            max_tokens=max_tokens,
-            parallel_tool_calls=True,
+        settings.update(
             anthropic_cache_instructions=True,
             anthropic_cache_tool_definitions=True,
             anthropic_cache_messages=True,
         )
-    if isinstance(model, OpenAIChatModel) and reasoning_effort is not None:
-        return OpenAIChatModelSettings(
-            max_tokens=max_tokens,
-            parallel_tool_calls=True,
-            openai_reasoning_effort=OPENAI_REASONING_EFFORT_MAP.get(
-                reasoning_effort, reasoning_effort
-            ),
-        )
-    return ModelSettings(max_tokens=max_tokens, parallel_tool_calls=True)
+    return settings
 
 
-def _build_summary_model_settings(model: Model, max_tokens: int) -> ModelSettings:
-    """Cap summary output tokens and disable optional thinking."""
-    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIChatModelSettings
-
-    summary_max_tokens = min(max_tokens, 4096)
-    if isinstance(model, OpenAIChatModel) and not model.profile.get(
-        "supports_thinking", False
-    ):
-        return OpenAIChatModelSettings(
-            max_tokens=summary_max_tokens,
-            openai_reasoning_effort="none",
-        )
-    return ModelSettings(max_tokens=summary_max_tokens, thinking=False)
+def _build_summary_model_settings(
+    model: Model, max_tokens: int | None, reasoning_effort: str | None
+) -> ModelSettings:
+    """Use the same request budget and effort for compaction as for planning."""
+    settings = build_request_settings(model, max_tokens, reasoning_effort)
+    if not isinstance(model, OpenAIChatModel):
+        settings["thinking"] = False if reasoning_effort == "none" else reasoning_effort
+    return settings
 
 
 _IMAGE_REF_RE = re.compile(r"See file [0-9a-f]{6}\.")
@@ -423,7 +426,8 @@ class _SlidingWindowCompaction(SlidingWindowCompaction):
 def _build_compaction(
     model: Model,
     *,
-    max_tokens: int,
+    max_tokens: int | None,
+    reasoning_effort: str | None = None,
     context_window: int | None = None,
 ) -> TieredCompaction:
     """Assemble tiered compaction: zero-LLM cleanup first, then incremental summary."""
@@ -464,7 +468,9 @@ def _build_compaction(
                 fallback_chain=[
                     _SummarizingCompaction(
                         model=model,
-                        model_settings=_build_summary_model_settings(model, max_tokens),
+                        model_settings=_build_summary_model_settings(
+                            model, max_tokens, reasoning_effort
+                        ),
                         max_messages=1,
                         keep_messages=16,
                         keep_tokens=keep_tokens,

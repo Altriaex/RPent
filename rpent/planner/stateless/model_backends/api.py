@@ -33,7 +33,11 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
 
 from rpent.planner.api_loop import build_model_settings
-from rpent.planner.base import REASONING_EFFORTS, _wait_for_cleanup
+from rpent.planner.base import (
+    REASONING_EFFORTS,
+    _validate_max_tokens,
+    _wait_for_cleanup,
+)
 from rpent.planner.context.adapters import request_to_pydantic_ai
 from rpent.planner.context.strategy import Request
 from rpent.planner.context.types import (
@@ -182,35 +186,6 @@ class _CaptureCapability(AbstractCapability[None]):
         return request_context
 
 
-_GOOGLE_THINKING_BUDGET_MAP: dict[str, int] = {
-    "minimal": 128,
-    "low": 2048,
-    "medium": 8192,
-    "high": 24576,
-    "xhigh": 24576,
-}
-
-
-def _min_thinking_budget(model: Any, thinking: Any) -> int:
-    if not isinstance(thinking, str):
-        return 0
-    from pydantic_ai.models.anthropic import (
-        ANTHROPIC_THINKING_BUDGET_MAP,
-        AnthropicModel,
-    )
-    from pydantic_ai.models.google import GoogleModel
-
-    if isinstance(model, AnthropicModel) and not model.profile.get(
-        "anthropic_supports_adaptive_thinking", False
-    ):
-        return int(ANTHROPIC_THINKING_BUDGET_MAP.get(thinking, 0))
-    if isinstance(model, GoogleModel) and not model.profile.get(
-        "google_supports_thinking_level", True
-    ):
-        return _GOOGLE_THINKING_BUDGET_MAP.get(thinking, 0)
-    return 0
-
-
 class ApiBackend:
     """Native async stateless submission backend over any Pydantic AI ``Model``."""
 
@@ -221,15 +196,13 @@ class ApiBackend:
         self,
         *,
         model: Model,
-        max_tokens: int = 8192,
+        max_tokens: int | None = None,
         reasoning_effort: str = "none",
         no_images: bool = False,
         timeout_s: float = DEFAULT_TURN_TIMEOUT_S,
     ) -> None:
         if reasoning_effort not in REASONING_EFFORTS:
             raise ValueError(f"unsupported reasoning effort: {reasoning_effort}")
-        if isinstance(max_tokens, bool) or max_tokens < 1:
-            raise ValueError("max_tokens must be positive")
         if (
             isinstance(timeout_s, bool)
             or not math.isfinite(timeout_s)
@@ -238,7 +211,7 @@ class ApiBackend:
             raise ValueError("timeout_s must be finite and positive")
         self.model = model
         self.model_name = str(model.model_name or "")
-        self.max_tokens = int(max_tokens)
+        self.max_tokens = _validate_max_tokens(max_tokens)
         self.reasoning_effort = reasoning_effort
         self._tool_choice, self._settings = self._resolve_api_settings()
         self.no_images = no_images
@@ -296,9 +269,6 @@ class ApiBackend:
             base["anthropic_cache_messages"] = False
         thinking = False if self.reasoning_effort == "none" else self.reasoning_effort
         base["thinking"] = thinking
-        thinking_budget = _min_thinking_budget(self.model, thinking)
-        if thinking_budget > 0 and base["max_tokens"] <= thinking_budget:
-            base["max_tokens"] = thinking_budget + self.max_tokens
         # Anthropic rejects forced tool_choice when extended thinking is enabled.
         tool_choice: Literal["auto", "python"] = (
             "auto"

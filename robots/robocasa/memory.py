@@ -162,8 +162,6 @@ def selection_errors(
     if profile == "hf":
         if globals_ != [GLOBAL_FILE] or families:
             errors.append("HF evaluation requires its fixed global file")
-    elif not globals_:
-        errors.append("local evaluation requires global memory")
     identity = {"suite": "robocasa", "regime": split, "task_id": task_name}
     if any(
         not _layer_file(name, "task-family")
@@ -269,9 +267,8 @@ class TaskMemory:
             if (root / GLOBAL_FILE).exists()
             else []
         )
-        if not global_files:
-            required = "global/*.md" if profile == "local" else GLOBAL_FILE
-            raise ValueError(f"task-global requires {root / required}")
+        if profile == "hf" and not global_files:
+            raise ValueError(f"task-global requires {root / GLOBAL_FILE}")
         contents.update({name: read(name) for name in global_files})
         selected = tuple(contents)
         missing = tuple(name for name in wanted if name not in contents)

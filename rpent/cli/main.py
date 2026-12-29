@@ -151,7 +151,7 @@ def _build_argparser() -> argparse.ArgumentParser:
         description="RPent: Agentic Infrastructure for the Physical World",
         epilog="To verify the LLM backend before starting a run, use "
         "rpent-check-llm (e.g. rpent-check-llm --planner api "
-        "--model anthropic:claude-opus-4-8).",
+        "--model openai:gpt-5.5).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         add_help=False,
     )
@@ -246,7 +246,13 @@ def _build_argparser() -> argparse.ArgumentParser:
         help="RPent tool-call budget for the whole task; follow-up input does not "
         "reset it (default: 100; 120 with --context-strategy reconstructed_history).",
     )
-    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument(
+        "--max-tokens",
+        type=int,
+        default=None,
+        help="API output limit per response. Required for Anthropic Messages, "
+        "otherwise omitted by default.",
+    )
     ap.add_argument(
         "--context-window",
         type=int,
@@ -1111,6 +1117,11 @@ def main() -> int:
         cancelled_reason=cancelled_reason,
     )
     elapsed = time.time() - t0
+    task_id = task_state.task_id if task_state is not None else None
+    if not task_id or not (
+        Path(output_dir) / "trajectories" / task_id / "task.json"
+    ).is_file():
+        task_id = None
 
     transcript_path = Path(output_dir) / f"transcript_{recipe_tag}.json"
     record = {
@@ -1147,6 +1158,7 @@ def main() -> int:
                     task_desc=dict(task_desc),
                     environment_success=environment_success,
                     environment_metrics=environment_metrics,
+                    task_id=task_id,
                     agent_error=agent_error,
                     elapsed_s=elapsed,
                     planner=args.planner,

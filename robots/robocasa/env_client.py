@@ -46,6 +46,7 @@ class RoboCasaEnvClient(BaseEnvClient):
     }
 
     def __init__(self, client: RpcClient, *, expected_meta: dict):
+        self.control_steps: int = 0
         super().__init__(client, expected_meta=expected_meta)
         self.camera_h = expected_meta["camera_h"]
         self.camera_w = expected_meta["camera_w"]
@@ -58,6 +59,7 @@ class RoboCasaEnvClient(BaseEnvClient):
         self.last_obs = self._client.call(
             "env.reset", timeout_s=self._TIMEOUT_S["env.reset"]
         )
+        self.control_steps = 0
         return self.last_obs
 
     def step(self, flat_action):
@@ -65,6 +67,7 @@ class RoboCasaEnvClient(BaseEnvClient):
             "env.step", args=(flat_action,), timeout_s=self._TIMEOUT_S["env.step"]
         )
         self.last_obs = result[0]
+        self.control_steps += 1
         return result
 
     def check_success(self):

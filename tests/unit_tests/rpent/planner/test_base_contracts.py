@@ -219,6 +219,7 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
         dashboard_events=NullDashboardEventSink(),
         context_strategy="reconstructed_history",
     )
+    assert api_default.backend.max_tokens is None
     assert api_default.turn_timeout_s == DEFAULT_TURN_TIMEOUT_S
     assert api_default.planner_timeout_s == 1200.0
     assert api_default.turn_timeout_s < api_default.planner_timeout_s
@@ -254,6 +255,7 @@ def test_build_planner_stateless_api_turn_timeout_and_codex_reasoning_effort(
         dashboard_events=NullDashboardEventSink(),
         context_strategy="reconstructed_history",
         reasoning_effort=None,
+        max_tokens=None,
     )
     assert built_codex.backend.reasoning_effort == "high"
     assert built_codex.turn_timeout_s < built_codex.planner_timeout_s

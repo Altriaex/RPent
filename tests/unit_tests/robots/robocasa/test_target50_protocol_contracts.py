@@ -16,12 +16,18 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from components.sim.robocasa.env_server import (
+    RoboCasaEnvFacade,
+    _split_kwargs,
+    parse_layout_and_style_ids,
+)
 from robots.robocasa import robot_spec
 from robots.robocasa.eval.result import build_cell_result, finalize_cell_result
 from robots.robocasa.eval.validate_target50 import validate_results
@@ -199,9 +205,10 @@ def test_target50_runtime_protocol_is_frozen():
     }
 
 
+@pytest.mark.parametrize("pairs", [None, [[2, 2], [7, 7]]])
 @pytest.mark.parametrize("mujoco_gl", [None, "egl", "osmesa"])
 def test_spawned_environment_preserves_backend_and_uses_cli_seed(
-    tmp_path, monkeypatch, mujoco_gl
+    tmp_path, monkeypatch, mujoco_gl, pairs
 ):
     captured = {}
 
@@ -225,10 +232,21 @@ def test_spawned_environment_preserves_backend_and_uses_cli_seed(
         split="target",
         seed=7,
         env_cuda_device=0,
+        layout_and_style_ids=pairs,
     )
 
-    daemon, client = robot_spec._spawn_env_server(args, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    daemon, client = robot_spec._spawn_env_server(args, Path("run"))
 
+    cmd = captured["cmd"]
+    assert f"--scene-log-path={tmp_path / 'run' / 'scene_history.jsonl'}" in cmd
+    if pairs is None:
+        assert "--layout-and-style-ids" not in cmd
+        assert "layout_and_style_ids" not in robot_spec._task_desc(args)
+    else:
+        raw = cmd[cmd.index("--layout-and-style-ids") + 1]
+        assert parse_layout_and_style_ids(raw) == pairs
+        assert robot_spec._task_desc(args)["layout_and_style_ids"] == pairs
     seed_index = captured["cmd"].index("--seed")
     assert captured["cmd"][seed_index + 1] == "7"
     assert captured["env_overrides"]["RLDX_RESET_SEED"] == ""
@@ -236,6 +254,44 @@ def test_spawned_environment_preserves_backend_and_uses_cli_seed(
     assert captured["started"] is True
     assert daemon is not None
     assert client == "http://127.0.0.1:43210"
+
+
+@pytest.mark.parametrize("raw", ["[]", "{}", "[[1]]", "[[true, 2]]", "[[1, 2.0]]"])
+def test_kitchen_subset_rejects_invalid_pairs(raw):
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_layout_and_style_ids(raw)
+
+
+def test_custom_kitchen_reset_history_and_protocol(tmp_path, monkeypatch):
+    monkeypatch.delenv("RLDX_RESET_SEED", raising=False)
+    pairs = parse_layout_and_style_ids("[[7,7],[2,2],[7,7]]")
+    assert pairs == [[7, 7], [2, 2]]
+    assert _split_kwargs("pretrain", pairs) == {
+        "layout_ids": None,
+        "style_ids": None,
+        "layout_and_style_ids": [(7, 7), (2, 2)],
+        "obj_instance_split": "pretrain",
+    }
+    assert _split_kwargs("target")["layout_and_style_ids"] == [(i, i) for i in range(1, 11)]
+    result = _cell_result(layout_and_style_ids=pairs)
+    assert result["protocol_id"] is None
+    assert result["evaluation_split"] is None
+
+    facade = RoboCasaEnvFacade.__new__(RoboCasaEnvFacade)
+    facade._scene_log_path = tmp_path / "scene_history.jsonl"
+    facade._reset_seq = 0
+    facade.env = SimpleNamespace(reset=lambda: {}, get_ep_meta=lambda: {"lang": "Open"})
+    for seq, (layout, style) in enumerate(pairs):
+        facade.env.layout_id, facade.env.style_id = layout, style
+        assert facade.reset() == {}
+        rows = facade._scene_log_path.read_text().splitlines()
+        assert len(rows) == seq + 1
+        assert json.loads(rows[-1]) == {
+            "reset_seq": seq,
+            "layout_id": layout,
+            "style_id": style,
+            "task_language": "Open",
+        }
 
 
 def _memory_metadata(task_name="OpenDrawer") -> dict:
@@ -377,10 +433,24 @@ def test_robocasa_registers_and_adapts_shared_result_finalizer(tmp_path, monkeyp
         max_turns=100,
         planner_timeout_s=1800,
         finish_result={"status": "failure", "summary": "ignored claim"},
-        stats={"tool_calls": 3},
+        stats={"tool_calls": 3, "total_input_tokens": 100, "total_cached_input_tokens": 0},
+        task_id="episode",
+        environment_metrics={"control_steps": 4, "video_frames": 4, "timeline_aligned": True},
     )
 
     path = finalize_cell_result(context)
+    assert json.loads((tmp_path / "process_summary.json").read_text()) == {
+        "task_id": "episode",
+        "rpent_elapsed_s": 12.3,
+        "input_tokens": 100,
+        "cached_input_tokens": 0,
+        "output_tokens": None,
+        "turns_used": None,
+        "tool_calls": 3,
+        "control_steps": 4,
+        "video_frames": 4,
+        "timeline_aligned": True,
+    }
 
     assert path == tmp_path / "result.json"
     assert json.loads(path.read_text(encoding="utf-8")) == _cell_result(success=True)

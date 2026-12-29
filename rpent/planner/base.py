@@ -442,7 +442,14 @@ def build_api_model(model: str | None, base_url: str | None = None) -> "Model":
             kwargs["base_url"] = base_url
         return provider_cls(**kwargs)
 
-    return infer_model(model, provider_factory=_provider_factory)
+    resolved = infer_model(model, provider_factory=_provider_factory)
+    if model == "openai-chat:Qwen3.8-Flash-Next":
+        # This chat template accepts only one leading system message.
+        resolved.profile = {
+            **resolved.profile,
+            "openai_chat_supports_multiple_system_messages": False,
+        }
+    return resolved
 
 
 def _resolve_timeout_env(*env_names: str, default: float) -> float:
@@ -491,13 +498,15 @@ def _resolve_context_turn_timeout(planner_type: str) -> float:
     return _resolve_timeout_env("RPENT_TURN_TIMEOUT_S", default=default)
 
 
-def _validate_max_tokens(max_tokens: Any) -> int:
+def _validate_max_tokens(max_tokens: Any) -> int | None:
+    if max_tokens is None:
+        return None
     if (
         isinstance(max_tokens, bool)
         or not isinstance(max_tokens, int)
         or max_tokens <= 0
     ):
-        raise ValueError("max_tokens must be a positive integer")
+        raise ValueError("max_tokens must be a positive integer (CLI: --max-tokens)")
     return max_tokens
 
 
@@ -522,7 +531,7 @@ def build_context_planner(
     output_dir: str | Path | None = None,
     base_url: str | None = None,
     model: str | None = None,
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
     context_window: int | None = None,
     planner_timeout_s: float | None = None,
     reasoning_effort: str | None = None,
@@ -626,7 +635,7 @@ def build_planner(
     model: str | None = None,
     memory_dir: str | Path | None = None,
     use_memory: bool = True,
-    max_tokens: int = 8192,
+    max_tokens: int | None = None,
     context_window: int | None = None,
     planner_timeout_s: int | float | None = None,
     reasoning_effort: str | None = None,

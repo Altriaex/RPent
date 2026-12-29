@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime
@@ -24,6 +25,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from components.sim.robocasa.env_server import parse_layout_and_style_ids
 from robots.robocasa.eval.result import finalize_cell_result
 from robots.robocasa.memory import (
     MEMORY_VERSIONS,
@@ -300,6 +302,11 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         choices=ROBOCASA_SPLITS,
         help="RoboCasa data split (default: target)",
     )
+    parser.add_argument(
+        "--layout-and-style-ids",
+        type=parse_layout_and_style_ids,
+        help="Restrict kitchens to a JSON list of [layout, style] integer pairs.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--auto-merge-memory",
@@ -335,6 +342,13 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
         help="GPU ordinal for the local RoboCasa environment; may share GPUs with "
         "other services. Defaults to --cuda-device, then the service default.",
     )
+
+
+def _task_desc(args: argparse.Namespace) -> dict[str, Any]:
+    task = {"task_name": args.task_name, "split": args.split, "seed": args.seed}
+    if pairs := args.layout_and_style_ids:
+        task["layout_and_style_ids"] = pairs
+    return task
 
 
 def _parse_config(args: argparse.Namespace) -> RunConfig:
@@ -396,7 +410,7 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
         recipe_tag=recipe_tag,
         output_dir=output_dir,
         prompt_vars=prompt_vars,
-        task_desc={"task_name": args.task_name, "split": args.split, "seed": args.seed},
+        task_desc={**_task_desc(args), **({"explore": True} if explore else {})},
     )
 
 
@@ -412,6 +426,7 @@ def _spawn_env_server(
     if args.env_endpoint is None:
         host, port = "127.0.0.1", pick_free_port()
         device = resolve_cuda_device(args, "env")
+        pairs = args.layout_and_style_ids
         daemon = ProcessDaemon(
             name="env_server",
             cmd=[
@@ -429,6 +444,8 @@ def _spawn_env_server(
                 args.split,
                 "--seed",
                 str(args.seed),
+                f"--scene-log-path={output_dir.resolve() / 'scene_history.jsonl'}",
+                *(["--layout-and-style-ids", json.dumps(pairs)] if pairs else []),
                 "--transport",
                 "http",
                 "--host",
@@ -512,9 +529,7 @@ def _init_runtime(
             "env_client": RoboCasaEnvClient(
                 rpc,
                 expected_meta={
-                    "task_name": args.task_name,
-                    "split": args.split,
-                    "seed": args.seed,
+                    **_task_desc(args),
                     "camera_h": 256,
                     "camera_w": 256,
                 },

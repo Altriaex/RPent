@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,7 +25,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from robots.robocasa import robot_spec, toolkit
+from robots.robocasa import primitives, robot_spec, toolkit
+from robots.robocasa.env_client import RoboCasaEnvClient
 from rpent.dashboard.events import NullDashboardEventSink
 from rpent.memory import MemoryManager
 from rpent.robots import RunConfig
@@ -127,7 +129,7 @@ def test_toolkit_constructs_and_classifies_tools_with_a_fake(
     monkeypatch.setattr(
         toolkit.robocasa_tools,
         "dump_state",
-        lambda primitives, state, log: dumped.append(primitives) or _record(),
+        lambda primitives, state, log, timeline: dumped.append(primitives) or _record(),
     )
 
     native_result = ({}, 0.0, False, {})
@@ -183,6 +185,117 @@ def test_toolkit_constructs_and_classifies_tools_with_a_fake(
     assert env.step.call_count == 2
     assert env.render_camera.call_count == (6 if mode == "evaluation" else 0)
     assert len(state.action_records()) == (1 if mode == "evaluation" else 0)
+
+
+def test_control_count_tracks_successful_steps_since_reset():
+    meta = {"camera_h": 4, "camera_w": 4}
+    rpc = Mock()
+    rpc.call.side_effect = [meta, {}, ({}, 0, False, {}), RuntimeError("step"), {}]
+    client = RoboCasaEnvClient(rpc, expected_meta=meta)
+    assert client.control_steps == 0
+    client.step([])
+    with pytest.raises(RuntimeError, match="step"):
+        client.step([])
+    assert client.control_steps == 1
+    client.reset()
+    assert client.control_steps == 0
+
+
+@pytest.mark.parametrize(
+    ("count", "frames", "fail", "aligned"),
+    [(0, 0, False, True), (2, 2, False, True), (2, 1, False, False),
+     (1, 1, "encode", None), (1, 1, "save", None)],
+)
+def test_video_and_timeline(
+    tmp_path, monkeypatch, fake_single_arm_primitives, count, frames, fail, aligned
+):
+    rgb = np.zeros((4, 4, 3), dtype=np.uint8)
+    env = SimpleNamespace(
+        control_steps=0,
+        render_camera=lambda cam, depth: (rgb, np.zeros((4, 4))),
+        world_map=lambda cam: np.zeros((4, 4, 3)),
+        get_camera_meta=lambda cam: {"cam": cam, "x": env.control_steps},
+    )
+
+    class FakePrimitives(fake_single_arm_primitives.for_robot(primitives.RoboCasaPrimitives)):
+        hi_res = None
+        _keep_heavy = 2
+        _vla_desync = True
+
+        @property
+        def env(self):
+            return self.kwargs["env_client"]
+
+        def current_state_dict(self):
+            return dict(
+                state={}, robocasa_terminated=False, task_language="Open",
+                success=False, task_progress={},
+            )
+
+    monkeypatch.setattr(primitives, "RoboCasaPrimitives", FakePrimitives)
+    monkeypatch.setattr(templates, "default_variables", lambda: {"output_dir": str(tmp_path)})
+    robot = toolkit.RoboCasaToolkit(
+        runtime_kwargs={"env_client": env, "vla_client": object()},
+        dashboard_events=NullDashboardEventSink(),
+        memory=MemoryManager(tmp_path / "memory"),
+        state_output_dir=tmp_path,
+    )
+    state = robot.state
+    assert state.task_id is None
+    primitive = FakePrimitives.instances[0]
+    primitive.recorded_frame_count = Mock(return_value=frames)
+    primitive.stop_recording = Mock(return_value=[rgb] * frames)
+    if count:
+        task_id = state.start_task(instruction="Open", config=Payload("test", {}))
+        assert state.task_id == task_id
+        tool_id = state.register_tool_call(
+            planner_id=state.register_planner(backend="api"),
+            name="move_to",
+            arguments=Payload("json", {}),
+        )
+        env.control_steps = count
+        with ToolCallCapture(state, tool_id).bind():
+            robot.get_env_state(command={"action": "move_to"}, result={}, elapsed_s=1)
+        for cam in ("agentview", "wrist"):
+            assert state.load(f"{cam}_metadata.json", step=0)["x"] == 0
+            assert state.load(f"{cam}_metadata.json", step=1)["x"] == count
+    steps = json.loads((tmp_path / "states.json").read_text())["steps"]
+    assert steps[0]["extras"]["timeline"] == {
+        "control_range": [0, 0], "frame_range": [0, 0], "tool_call_id": None,
+    }
+    if count:
+        assert steps[1]["extras"]["timeline"] == {
+            "control_range": [0, count], "frame_range": [0, frames],
+            "tool_call_id": tool_id,
+        }
+    encode = Mock(side_effect=OSError("video") if fail == "encode" else None)
+    monkeypatch.setattr("rpent.session.base.imageio.mimwrite", encode)
+    save = Mock(return_value="episode.mp4")
+    if fail == "encode":
+        save = Mock(wraps=state.save)
+    elif fail == "save":
+        save.side_effect = OSError("video")
+    monkeypatch.setattr(state, "save", save)
+    metrics = robot.evaluation_metrics(success=False)
+    assert metrics == {
+        "control_steps": count, "video_frames": None if fail else frames,
+        "timeline_aligned": aligned,
+    }
+    assert robot.evaluation_metrics(success=False) == metrics
+    robot.close()
+    primitive.stop_recording.assert_called_once()
+    assert save.call_count == int(frames > 0)
+    if fail == "encode":
+        encode.assert_called_once()
+        assert not (tmp_path / "episode.mp4").exists()
+    if count == frames == 2:
+        records = state.records()
+        monkeypatch.setattr(state, "records", lambda: records)
+        records[1].extras["timeline"]["frame_range"][0] = 1
+        assert not robot._timeline_aligned(2, 2)
+        records[1].extras["timeline"]["frame_range"] = [0, 2]
+        records[1].extras["timeline"]["control_range"] = [0, 1]
+        assert not robot._timeline_aligned(2, 2)
 
 
 def test_solved_reads_only_the_final_environment_record() -> None:

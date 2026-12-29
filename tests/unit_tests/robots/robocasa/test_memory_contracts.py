@@ -40,6 +40,7 @@ def _args(
 ) -> argparse.Namespace:
     return argparse.Namespace(
         task_name="OpenDrawer",
+        layout_and_style_ids=None,
         split="target",
         seed=1,
         output_dir=tmp_path / "run",
@@ -399,7 +400,7 @@ def test_legacy_task_directory_cannot_be_mistaken_for_missing_memory(
     [
         (None, "OpenDrawer", "global/GLOBAL_MEMORY.md"),
         (None, "OpenDrawer", "task-specific/OpenDrawer_s0.json"),
-        ({"vla"}, None, "global/GLOBAL_MEMORY.md"),
+        ({"env"}, None, "global/GLOBAL_MEMORY.md"),
     ],
 )
 def test_invalid_memory_prevents_runtime_start(
@@ -412,6 +413,8 @@ def test_invalid_memory_prevents_runtime_start(
     (root / missing).unlink()
     args = _args(tmp_path, memory_dir=root)
     args.task_name = task_name
+    if missing.startswith("global/"):
+        args.memory_profile = "hf"
     spawn = Mock()
     monkeypatch.setattr(robot_spec, "try_spawn_server", spawn)
 
@@ -480,7 +483,11 @@ def test_dashboard_checks_each_task_before_starting_its_env(
     spawn.reset_mock()
 
     if missing == "global":
-        path.unlink()  # Also catch a file removed after shared startup.
+        path.unlink()
+        args.task_name = "OpenDrawer"
+        spec.init_runtime(args, tmp_path / "run", NullDashboardEventSink(), {"env"})
+        assert [call.args[2] for call in spawn.call_args_list] == ["env"]
+        return
     state = SimpleNamespace(
         task_replacement_requested=False,
         task_finalization_cancelled=False,
@@ -632,8 +639,16 @@ def test_local_global_only_and_multiple_plain_global_leaves(tmp_path, make_corpu
     with pytest.raises(ValueError, match="task-global requires"):
         TaskMemory.load(root, "OpenDrawer", profile="hf")
     (root / "global/second.md").unlink()
-    with pytest.raises(ValueError, match="task-global requires"):
-        TaskMemory.load(root, "OpenDrawer", profile="local")
+    empty = TaskMemory.load(root, "OpenDrawer", profile="local")
+    assert empty.metadata()["selected_files"] == []
+    assert selection_errors(empty.metadata(), "OpenDrawer", "target") == []
+    assert TaskMemory.load(root, None, profile="local").selected == ()
+
+    task_only = make_corpus(tmp_path / "task-only", global_memory=False)
+    selection = TaskMemory.load(task_only, "OpenDrawer", profile="local")
+    assert "task-specific/OpenDrawer_s0.json" in selection.selected
+    assert "task-specific/OpenDrawer_s0_recipe.jsonl" in selection.selected
+    assert selection_errors(selection.metadata(), "OpenDrawer", "target") == []
 
 
 @pytest.mark.parametrize("memory_exists", [False, True])

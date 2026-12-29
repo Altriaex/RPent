@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import struct
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,9 +72,10 @@ def import_codex_trace(state: EnvState, trace_root: Path) -> dict[str, Any]:
         events.sort(key=lambda event: event["seq"])
         stats["bundles"] += 1
 
-        planner_ids = _import_codex_planners(state, events, trace_file, stats)
+        payloads = _TracePayloads(trace_file, stats["errors"])
+        planner_ids = _import_codex_planners(state, events, payloads, stats)
         _import_codex_tools(
-            state, events, planner_ids, tools_by_mcp_id, trace_file, stats
+            state, events, planner_ids, tools_by_mcp_id, payloads, stats
         )
     stats["unlinked_tool_calls"] = sum(
         call.planner_id is None for call in state.tool_call_records()
@@ -113,43 +115,93 @@ def finalize_codex_capture(
     return stats
 
 
-def _read_codex_payload(
-    trace_file: Path,
-    reference: dict[str, Any] | None,
-    format: str,
-    errors: list[str],
-) -> Payload:
-    """Read a native payload and retain the reason for missing content."""
-    if reference is None:
-        reason = MissingInfo("not_recorded", "No native payload reference.")
-    else:
-        bundle = trace_file.parent.resolve()
+class _TracePayloads:
+    """Resolve file and shard references within a single Codex trace bundle."""
+
+    def __init__(self, trace_file: Path, errors: list[str]) -> None:
+        self.trace_file = trace_file
+        self.bundle = trace_file.parent.resolve()
+        self.errors = errors
+        self.shards: dict[int, dict[str, bytes]] = {}
+
+    def _path(self, name: str) -> Path:
+        path = (self.bundle / name).resolve()
+        if not path.is_relative_to(self.bundle):
+            raise ValueError("payload path is outside the trace bundle")
+        return path
+
+    def _load_shard(self, shard: int) -> dict[str, bytes]:
+        import zstandard
+
+        # SDK 0.180 stores length-prefixed UTF-8 IDs and JSON in a Zstandard stream.
+        path = self._path(f"payloads/{shard:06d}.zst")
+        header = struct.Struct("<HQ")
+        records = {}
         try:
-            path = (bundle / reference["path"]).resolve()
-            if not path.is_relative_to(bundle):
-                raise ValueError("payload path is outside the trace bundle")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("expected a native payload object")
-        except (OSError, ValueError) as exc:
-            detail = f"{trace_file}: {reference['path']}: {exc}"
-            errors.append(detail)
-            reason = MissingInfo("capture_failed", detail)
+            with zstandard.open(path, "rb") as stream:
+                while prefix := stream.read(header.size):
+                    id_size, size = header.unpack(prefix)
+                    key = stream.read(id_size).decode("utf-8")
+                    data = stream.read(size)
+                    if len(data) != size:
+                        raise ValueError(f"truncated payload {key} in {path}")
+                    records[key] = data
+        except (struct.error, zstandard.ZstdError) as exc:
+            raise ValueError(f"invalid Codex shard {path}: {exc}") from exc
+        return records
+
+    def _resolve(self, reference: dict[str, Any], kind: str) -> str:
+        if "path" in reference:
+            return self._path(reference["path"]).read_text(encoding="utf-8")
+
+        shard = reference["shard"]
+        if type(shard) is not int or reference["kind"]["type"] != kind:
+            raise ValueError(f"expected {kind} with an integer shard, got {reference!r}")
+        if shard not in self.shards:
+            self.shards[shard] = self._load_shard(shard)
+        raw = self.shards[shard][reference["raw_payload_id"]].decode("utf-8")
+        parts = reference.get("parts")
+        if not parts:
+            return raw
+
+        # Each part fills one gap between consecutive JSON fragments.
+        fragments = json.loads(raw)
+        if not isinstance(fragments, list) or len(fragments) != len(parts) + 1:
+            raise ValueError("expected one more fragment than payload parts")
+        chunks = [fragments[0]]
+        for part, suffix in zip(parts, fragments[1:]):
+            chunks.extend((self._resolve(part, "content_value"), suffix))
+        return "".join(chunks)
+
+    def read(self, reference: dict[str, Any] | None, kind: str) -> Payload:
+        """Retain missing or unreadable references as partial payloads."""
+        if reference is None:
+            reason = MissingInfo("not_recorded", "No native payload reference.")
         else:
-            return Payload(
-                format,
-                data,
-                format_version="1",
-                completeness="complete",
-                base64_paths=_codex_image_paths(data),
-            )
-    return Payload(
-        format,
-        None,
-        format_version="1",
-        completeness="partial",
-        missing={"": reason},
-    )
+            try:
+                data = json.loads(self._resolve(reference, kind))
+                if not isinstance(data, dict):
+                    raise ValueError("expected a native payload object")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                key = reference.get("path", reference.get("raw_payload_id"))
+                detail = f"{self.trace_file}: {key}: {exc}"
+                self.errors.append(detail)
+                reason = MissingInfo("capture_failed", detail)
+            else:
+                return Payload(
+                    f"codex.{kind}",
+                    data,
+                    format_version="1",
+                    completeness="complete",
+                    base64_paths=_codex_image_paths(data),
+                )
+        return Payload(
+            f"codex.{kind}",
+            None,
+            format_version="1",
+            completeness="partial",
+            missing={"": reason},
+        )
 
 
 def _codex_image_paths(value: Any, pointer: str = "") -> dict[str, str]:
@@ -213,7 +265,7 @@ def _expand_codex_request(request: Payload, parent: PlannerRecord | None) -> Pay
 def _import_codex_planners(
     state: EnvState,
     events: list[dict[str, Any]],
-    trace_file: Path,
+    payloads: _TracePayloads,
     stats: dict[str, Any],
 ) -> list[str]:
     """Import native model calls and return their planner IDs in registration order."""
@@ -250,12 +302,7 @@ def _import_codex_planners(
                 for field in ("response", "ended_at")
             }
             if started:
-                request = _read_codex_payload(
-                    trace_file,
-                    payload["request_payload"],
-                    "codex.inference_request",
-                    stats["errors"],
-                )
+                request = payloads.read(payload["request_payload"], "inference_request")
                 previous_response_id = (request.data or {}).get("previous_response_id")
                 parent_id = planners_by_response_id.get(previous_response_id)
                 if previous_response_id is not None:
@@ -266,7 +313,7 @@ def _import_codex_planners(
                 )
                 if "/input" in request.missing:
                     stats["errors"].append(
-                        f"{trace_file}: {inference_id}: {request.missing['/input'].detail}"
+                        f"{payloads.trace_file}: {inference_id}: {request.missing['/input'].detail}"
                     )
             else:
                 missing.update(
@@ -292,9 +339,7 @@ def _import_codex_planners(
             "partial_response_payload"
         )
         response = (
-            _read_codex_payload(
-                trace_file, reference, "codex.inference_response", stats["errors"]
-            )
+            payloads.read(reference, "inference_response")
             if reference
             else None
         )
@@ -336,7 +381,7 @@ def _import_codex_tools(
     events: list[dict[str, Any]],
     planner_ids: list[str],
     tools_by_mcp_id: dict[str, ToolCallRecord],
-    trace_file: Path,
+    payloads: _TracePayloads,
     stats: dict[str, Any],
 ) -> None:
     """Associate captured MCP calls and import other native tool executions."""
@@ -429,16 +474,11 @@ def _import_codex_tools(
                 stats["linked_tool_calls"] += 1
             continue
 
-        invocation = _read_codex_payload(
-            trace_file,
-            payload.get("invocation_payload"),
-            "codex.tool_invocation",
-            stats["errors"],
-        )
+        invocation = payloads.read(payload.get("invocation_payload"), "tool_invocation")
         invocation_data = invocation.data or {}
         name = invocation_data.get("tool_name") or payload["summary"].get("label")
         if name is None:
-            stats["errors"].append(f"{trace_file}: no tool name for {key[1]}.")
+            stats["errors"].append(f"{payloads.trace_file}: no tool name for {key[1]}.")
             continue
         if (
             name.startswith("mcp__rpent__")
@@ -459,12 +499,7 @@ def _import_codex_tools(
                 terminal["wall_time_unix_ms"] / 1000, timezone.utc
             )
             if terminal["payload"].get("result_payload") is not None:
-                feedback = _read_codex_payload(
-                    trace_file,
-                    terminal["payload"]["result_payload"],
-                    "codex.tool_result",
-                    stats["errors"],
-                )
+                feedback = payloads.read(terminal["payload"]["result_payload"], "tool_result")
         missing = {
             field: reason for field, reason in missing.items() if reason is not None
         }

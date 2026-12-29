@@ -192,11 +192,13 @@ def test_api_backend_timeout_cancel_and_anthropic_thinking_tool_choice(
 
     # Anthropic with thinking enabled downgrades tool_choice to 'auto' and appends guidance.
     anth_model = AnthropicModel("claude-sonnet-4-5")
-    anth_high = ApiBackend(model=anth_model, reasoning_effort="high")
+    with pytest.raises(ValueError, match="AnthropicModel.*--max-tokens"):
+        ApiBackend(model=anth_model)
+    anth_high = ApiBackend(model=anth_model, reasoning_effort="high", max_tokens=32768)
     assert anth_high._tool_choice == "auto"
     assert PYTHON_TOOL_FORMAT_GUIDANCE in anth_high.adapt_system_prompt("Base rules.")
 
-    anth_none = ApiBackend(model=anth_model, reasoning_effort="none")
+    anth_none = ApiBackend(model=anth_model, reasoning_effort="none", max_tokens=8192)
     assert anth_none._tool_choice == "python"
     assert PYTHON_TOOL_FORMAT_GUIDANCE not in anth_none.adapt_system_prompt(
         "Base rules."
@@ -214,7 +216,8 @@ def test_api_backend_validation_capture_and_finish_reason_errors(
     )
     with pytest.raises(ValueError, match="unsupported reasoning effort"):
         ApiBackend(model=dummy_model, reasoning_effort="invalid")
-    with pytest.raises(ValueError, match="max_tokens must be positive"):
+    assert "max_tokens" not in ApiBackend(model=dummy_model)._settings
+    with pytest.raises(ValueError, match="max_tokens must be a positive integer"):
         ApiBackend(model=dummy_model, max_tokens=0)
     with pytest.raises(ValueError, match="timeout_s must be finite and positive"):
         ApiBackend(model=dummy_model, timeout_s=0.0)
@@ -370,7 +373,7 @@ def test_external_cancel_propagates_on_python_310(
         )
         assert empty_res.status == "no_code"
 
-        # Extended thinking lifts max_tokens above Anthropic's thinking budget.
+        # Respect the caller's explicit output budget even with thinking enabled.
         from pydantic_ai.models.anthropic import AnthropicModel
         from pydantic_ai.providers.anthropic import AnthropicProvider
 
@@ -382,6 +385,6 @@ def test_external_cancel_propagates_on_python_310(
             max_tokens=8192,
             reasoning_effort="high",
         )
-        assert anthropic_backend._settings["max_tokens"] > 16384
+        assert anthropic_backend._settings["max_tokens"] == 8192
     finally:
         tools.close()

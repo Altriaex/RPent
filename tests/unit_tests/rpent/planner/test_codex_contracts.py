@@ -35,7 +35,7 @@ from rpent.planner._codex_shared import (
     PROVIDER_ID,
     _codex_mcp_config_overrides,
 )
-from rpent.planner.base import exploration_handoff
+from rpent.planner.base import build_planner, exploration_handoff
 from rpent.planner.codex import CodexPlanner
 from rpent.planner.utils.http_mcp_server import HttpMcpServer
 from rpent.session import EnvState, MissingInfo, Payload, codex_capture
@@ -567,7 +567,15 @@ def test_planner_forwards_configured_service_tier(
         },
     ]
 
-    make_planner(tmp_path, RecordingSink()).solve(
+    build_planner(
+        "codex",
+        output_dir=tmp_path,
+        recipe_tag="tag",
+        robot_name="demo",
+        model="fake-codex",
+        dashboard_events=RecordingSink(),
+        max_tokens=None,
+    ).solve(
         system_prompt="system rules",
         user_message="user task",
         toolkit=FakeToolkit(),

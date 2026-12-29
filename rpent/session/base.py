@@ -215,6 +215,12 @@ class EnvState:
             task.result = result
             task.ended_at = datetime.now(timezone.utc)
 
+    @property
+    def task_id(self) -> str | None:
+        """Return the active or completed trajectory's identifier."""
+        with self._records_lock:
+            return self._task.task_id if self._task is not None else None
+
     def get_task(self) -> TaskRecord | None:
         """Return a task snapshot, or None before start_task()."""
         with self._records_lock:

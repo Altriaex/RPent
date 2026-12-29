@@ -314,6 +314,8 @@ def test_anthropic_request_retains_all_prompt_cache_controls(tmp_path, monkeypat
         raise RuntimeError("offline request captured")
 
     monkeypatch.setattr(model.client.beta.messages, "create", capture)
+    with pytest.raises(ValueError, match="AnthropicModel.*--max-tokens"):
+        solve(tmp_path, model)
     result, _, _ = solve(tmp_path, model, max_tokens=321)
     assert result.error == "RuntimeError: offline request captured"
     assert len(requests) == 1
@@ -1123,13 +1125,9 @@ def test_multi_run_compaction_does_not_summarize_after_budget_exhausted(
     )
 
 
-@pytest.mark.parametrize(
-    ("model_name", "expected_effort"),
-    [("deepseek-v4.1-flash", "none"), ("o3", None)],
-)
-def test_compaction_summary_disables_optional_thinking(
-    tmp_path, model_name, expected_effort
-):
+@pytest.mark.parametrize("model_name", ["deepseek-v4.1-flash", "o3"])
+@pytest.mark.parametrize("max_tokens", [None, 8192])
+def test_compaction_summary_preserves_request_settings(tmp_path, model_name, max_tokens):
     import httpx
     from openai import AsyncOpenAI
     from pydantic_ai.models.openai import OpenAIChatModel
@@ -1199,7 +1197,7 @@ def test_compaction_summary_disables_optional_thinking(
     result, _, _ = solve(
         tmp_path,
         OpenAIChatModel(model_name, provider=OpenAIProvider(openai_client=sdk)),
-        max_tokens=8192,
+        max_tokens=max_tokens,
         context_window=6000,
         reasoning_effort="high",
         no_images=True,
@@ -1207,8 +1205,12 @@ def test_compaction_summary_disables_optional_thinking(
     )
     assert result.error is None
     (summary,) = [b for b in bodies if "tools" not in b]
-    assert summary.get("reasoning_effort") == expected_effort
-    assert summary.get("max_tokens", summary.get("max_completion_tokens")) == 4096
+    for body in bodies:
+        assert body["reasoning_effort"] == "high"
+        if max_tokens is None:
+            assert {"max_tokens", "max_completion_tokens"}.isdisjoint(body)
+        else:
+            assert body.get("max_tokens", body.get("max_completion_tokens")) == max_tokens
     assert "parallel_tool_calls" not in summary
 
 

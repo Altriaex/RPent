@@ -69,6 +69,7 @@ def dump_state(
     primitives: RoboCasaPrimitives,
     env_state: EnvState,
     log: dict | None = None,
+    timeline: dict[str, str | list[int] | None] | None = None,
 ) -> StepRecord:
     """Record one RoboCasa observation through its owned state record.
 
@@ -91,6 +92,7 @@ def dump_state(
             "success": state_dict["success"],
             "task_progress": state_dict["task_progress"],
             "vla_desync": primitives._vla_desync,
+            **({"timeline": timeline} if timeline is not None else {}),
         },
     ) as step_idx:
         _save_observation_artifacts(primitives, env_state, step_idx)
@@ -130,9 +132,7 @@ def _save_observation_artifacts(
         env_state.save(image_name, rgb, step=step_idx)
         env_state.save(depth_name, depth.astype(np.float32), step=step_idx)
         env_state.save(world_name, env.world_map(cam).astype(np.float32), step=step_idx)
-        if cam not in primitives._cam_meta_cache or cam == "wrist":
-            primitives._cam_meta_cache[cam] = env.get_camera_meta(cam)
-        env_state.save(meta_name, primitives._cam_meta_cache[cam], step=step_idx)
+        env_state.save(meta_name, env.get_camera_meta(cam), step=step_idx)
 
     # ---- hi-res agentview (SAM grounding / fine localize) ----
     if hi_res:

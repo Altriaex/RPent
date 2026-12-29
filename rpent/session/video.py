@@ -69,6 +69,11 @@ class EpisodeVideoRecorder:
         self._primitives.start_recording()
         self._cursor = self._primitives.recorded_frame_count()
 
+    @property
+    def frame_cursor(self) -> int:
+        """Return the exclusive end of the last recorded clip."""
+        return self._cursor
+
     def take_clip_start(self) -> int:
         """Advance the clip cursor to the current frame count and return the prior mark."""
         frame_start = self._cursor
@@ -102,11 +107,15 @@ class EpisodeVideoRecorder:
                 exc,
             )
 
-    def save_episode_video(self) -> None:
-        """Stop recording and save buffered frames as ``episode.mp4``."""
+    def save_episode_video(self) -> int | None:
+        """Return the saved frame count, zero for no frames, or None on failure."""
         try:
             frames = self._primitives.stop_recording()
-            if frames:
-                self._state.save("episode.mp4", frames, step=None, fps=self._fps)
+            if not frames:
+                return 0
+            if self._state.save("episode.mp4", frames, step=None, fps=self._fps) is None:
+                return None
+            return len(frames)
         except Exception as exc:
             logger.warning("failed to save episode video: %s", exc)
+            return None

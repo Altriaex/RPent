@@ -30,7 +30,7 @@ from components.sim.robocasa.env_server import DEFAULT_CAMS
 from robots.robocasa import tools as robocasa_tools
 from rpent.dashboard.events import DashboardEventSink
 from rpent.session import EnvState
-from rpent.session.env_capture import CapturingEnvClient
+from rpent.session.env_capture import CapturingEnvClient, current_tool_call
 from rpent.session.video import EpisodeVideoRecorder
 from rpent.tools import ToolResult, iter_tools
 from rpent.tools.direct_action import direct_action_tool
@@ -153,10 +153,21 @@ class RoboCasaToolkit(Toolkit):
         elapsed_s: float,
     ) -> ToolResult:
         frame_start = self._video.take_clip_start()
+        timeline = None
+        if self._mode == "evaluation":
+            call = current_tool_call.get()
+            control_end = self._primitives.env.control_steps
+            timeline = {
+                "tool_call_id": call.tool_call_id if call is not None else None,
+                "control_range": [self._control_cursor, control_end],
+                "frame_range": [frame_start, self._video.frame_cursor],
+            }
+            self._control_cursor = control_end
         record = robocasa_tools.dump_state(
             self._primitives,
             self._state,
             log={"command": command, "result": result, "elapsed_s": elapsed_s},
+            timeline=timeline,
         )
         self._video.save_action_clip(
             frame_start=frame_start,
@@ -199,7 +210,20 @@ class RoboCasaToolkit(Toolkit):
             primitives.reset()
         self._video = EpisodeVideoRecorder(primitives, self._state)
         self._video.start()
-        record = robocasa_tools.dump_state(primitives, self._state, log=None)
+        self._control_cursor = 0
+        self._video_flushed = False
+        self._video_metrics: dict[str, int | bool | None] = {}
+        initial = {
+            "tool_call_id": None,
+            "control_range": [0, 0],
+            "frame_range": [0, 0],
+        }
+        record = robocasa_tools.dump_state(
+            primitives,
+            self._state,
+            log=None,
+            timeline=initial if self._mode == "evaluation" else None,
+        )
         try:
             self._state.save(
                 "success_criteria.md",
@@ -211,10 +235,48 @@ class RoboCasaToolkit(Toolkit):
         self._primitives = primitives
         self._publish_step(record)
 
+    def _timeline_aligned(self, control_steps: int, video_frames: int) -> bool:
+        records = self._state.records()
+        if control_steps != video_frames or not records:
+            return False
+        # EnvState appends records in step order, starting at the initial observation.
+        control_end = frame_end = 0
+        for index, record in enumerate(records):
+            timeline = record.extras["timeline"]
+            c0, c1 = timeline["control_range"]
+            f0, f1 = timeline["frame_range"]
+            if c0 != control_end or f0 != frame_end or c1 < c0 or f1 < f0:
+                return False
+            if index == 0 and (c1 != 0 or f1 != 0):
+                return False
+            control_end, frame_end = c1, f1
+        return control_end == control_steps and frame_end == video_frames
+
+    def _flush_video_and_metrics(self) -> dict[str, int | bool | None]:
+        if not self._video_flushed:
+            frames = self._video.save_episode_video()
+            self._video_flushed = True
+            if self._mode == "evaluation":
+                steps = self._primitives.env.control_steps
+                self._video_metrics = {
+                    "control_steps": steps,
+                    "video_frames": frames,
+                    "timeline_aligned": (
+                        self._timeline_aligned(steps, frames) if frames is not None else None
+                    ),
+                }
+        return self._video_metrics
+
+    def evaluation_metrics(self, *, success: bool | None) -> dict[str, Any]:
+        """Finalize the episode video after actions drain and before shutdown."""
+        if self._mode == "exploration":
+            return super().evaluation_metrics(success=success)
+        return self._flush_video_and_metrics()
+
     def close(self) -> None:
-        """Flush the agent-side video buffer through ``EnvState``."""
+        """Flush any remaining video when closing outside normal evaluation."""
         super().close()
-        self._video.save_episode_video()
+        self._flush_video_and_metrics()
 
     def solved(self) -> bool:
         """Return the success value from the final recorded environment state."""

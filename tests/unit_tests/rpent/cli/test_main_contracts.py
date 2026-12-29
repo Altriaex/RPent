@@ -373,7 +373,7 @@ def test_shared_cli_defaults_reach_robot_config_parser(
 
     assert args.model is None
     assert args.max_turns is None
-    assert args.max_tokens == 8192
+    assert args.max_tokens is None
     assert args.reasoning_effort is None
     assert args.dashboard is False
     assert args.dashboard_host == "127.0.0.1"

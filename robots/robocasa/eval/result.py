@@ -69,10 +69,13 @@ def build_cell_result(
     max_turns: int,
     cell_timeout_seconds: int | None,
     memory: dict[str, Any] | None = None,
+    layout_and_style_ids: list[list[int]] | None = None,
 ) -> dict[str, Any]:
     """Build one sanitized, environment-authoritative cell result."""
-    protocol_id, evaluation_split = _target50_identity(
-        task_name, environment_split, seed
+    protocol_id, evaluation_split = (
+        (None, None)
+        if layout_and_style_ids
+        else _target50_identity(task_name, environment_split, seed)
     )
     reason = _termination_reason(agent_error, success)
     memory = memory or {}
@@ -104,6 +107,24 @@ def build_cell_result(
             "rldx_action_steps_per_chunk": action_steps,
         },
         "memory": memory,
+    }
+
+
+def build_process_summary(context: RunFinalizationContext) -> dict[str, Any]:
+    """Report single-session usage and motion independently of the task verdict."""
+    stats = context.stats
+    metrics = context.environment_metrics
+    return {
+        "task_id": context.task_id,
+        "rpent_elapsed_s": round(context.elapsed_s, 1),
+        "input_tokens": stats.get("total_input_tokens"),
+        "cached_input_tokens": stats.get("total_cached_input_tokens"),
+        "output_tokens": stats.get("total_output_tokens"),
+        "turns_used": stats.get("turns_used"),
+        "tool_calls": stats.get("tool_calls"),
+        "control_steps": metrics.get("control_steps"),
+        "video_frames": metrics.get("video_frames"),
+        "timeline_aligned": metrics.get("timeline_aligned"),
     }
 
 
@@ -147,6 +168,7 @@ def finalize_cell_result(context: RunFinalizationContext) -> Path:
     record = build_cell_result(
         task_name=str(task["task_name"]),
         environment_split=str(task["split"]),
+        layout_and_style_ids=task.get("layout_and_style_ids"),
         seed=int(task["seed"]),
         success=bool(context.environment_success),
         environment_result_available=context.environment_success is not None,
@@ -159,4 +181,9 @@ def finalize_cell_result(context: RunFinalizationContext) -> Path:
         cell_timeout_seconds=context.planner_timeout_s,
         memory=memory,
     )
-    return write_json_atomic(context.output_dir / "result.json", record)
+    path = write_json_atomic(context.output_dir / "result.json", record)
+    if not task.get("explore"):
+        write_json_atomic(
+            context.output_dir / "process_summary.json", build_process_summary(context)
+        )
+    return path
