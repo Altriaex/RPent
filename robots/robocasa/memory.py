@@ -21,7 +21,7 @@ import json
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -121,11 +121,23 @@ def local_task_files(task_name: str, split: str) -> tuple[str, str, str]:
     )
 
 
-def _layer_file(name: object, directory: str) -> bool:
+def _global_image_files(directory: Path) -> list[Path]:
+    """Select direct PNG files without following links to other layers."""
+    images = []
+    for path in sorted(directory.glob("*.png")):
+        resolved = path.resolve()
+        if resolved.parent != directory or not resolved.name.endswith(".png"):
+            raise ValueError(f"memory image escapes global PNG selection: {path}")
+        if path.is_file():
+            images.append(path)
+    return images
+
+
+def _layer_file(name: object, directory: str, suffix: str = ".md") -> bool:
     if not isinstance(name, str):
         return False
     parts = name.split("/")
-    return len(parts) == 2 and parts[0] == directory and parts[1].endswith(".md")
+    return len(parts) == 2 and parts[0] == directory and parts[1].endswith(suffix)
 
 
 def selection_errors(
@@ -171,6 +183,8 @@ def selection_errors(
     ):
         errors.append("task-family identity does not match the current task/split")
     allowed = {*wanted, *globals_, *families}
+    if profile == "local":
+        allowed.update(name for name in selected if _layer_file(name, "global", ".png"))
     if any(name not in allowed for name in selected):
         errors.append("selected memory files violate the task/global boundary")
     if missing != [name for name in wanted if name not in selected]:
@@ -188,6 +202,7 @@ class TaskMemory:
     missing: tuple[str, ...]
     profile: str
     task_family: dict[str, dict[str, str]]
+    binary_contents: dict[str, bytes] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -270,11 +285,17 @@ class TaskMemory:
         if profile == "hf" and not global_files:
             raise ValueError(f"task-global requires {root / GLOBAL_FILE}")
         contents.update({name: read(name) for name in global_files})
-        selected = tuple(contents)
+
+        # Keep image bytes separate from text and list them after the strategy notes.
+        binary_contents = {}
+        if profile == "local":
+            for path in _global_image_files(root / "global"):
+                binary_contents[path.relative_to(root).as_posix()] = path.read_bytes()
+        selected = (*contents, *binary_contents)
         missing = tuple(name for name in wanted if name not in contents)
         for name in missing:
             logger.warning("memory layer not provided: %s", name)
-        return cls(root, contents, selected, missing, profile, families)
+        return cls(root, contents, selected, missing, profile, families, binary_contents)
 
     def metadata(self) -> dict[str, Any]:
         """Record the selected layers without pinning a data version."""
@@ -307,6 +328,7 @@ class RoboCasaMemoryManager(MemoryManager):
     def __init__(self, memory: TaskMemory, *, output_dir: Path | None = None):
         super().__init__(root=memory.root)
         self.selection = memory
+        self.binary_contents = memory.binary_contents
         self._read_files: set[str] = set()
         self._output_dir = output_dir
         if output_dir is not None:
@@ -346,17 +368,27 @@ class RoboCasaMemoryManager(MemoryManager):
                 raise PermissionError(
                     f"memory is outside current task/global selection: {path}"
                 )
-            if (self.root / relative).read_text(
-                encoding="utf-8"
-            ) != self.selection.contents[relative]:
+            source = self.root / relative
+            if relative in self.binary_contents:
+                changed = source.read_bytes() != self.binary_contents[relative]
+            else:
+                changed = (
+                    source.read_text(encoding="utf-8") != self.selection.contents[relative]
+                )
+            if changed:
                 raise ValueError(f"memory changed during this run: {relative}")
         return super().authorize_read(path)
 
-    def record_read(self, path: Path, content: str) -> None:
+    def record_read(self, path: Path, content: str | bytes) -> None:
         relative = self._relative_path(str(path))
         if relative is None:
             return
-        complete = content == self.selection.contents[relative]
+        expected = (
+            self.binary_contents[relative]
+            if relative in self.binary_contents
+            else self.selection.contents[relative]
+        )
+        complete = content == expected
         if complete:
             self._read_files.add(relative)
         if self._output_dir is not None:

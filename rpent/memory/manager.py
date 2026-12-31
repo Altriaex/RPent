@@ -143,6 +143,7 @@ class MemoryManager:
         self._root = Path(root).resolve()
         self._memory_access = memory_access
         self._inbox_cell_tag = inbox_cell_tag
+        self.binary_contents: dict[str, bytes] = {}
 
     @property
     def root(self) -> Path:
@@ -173,7 +174,7 @@ class MemoryManager:
         resolved = self._authorize(path, write=False)
         return resolved, sorted(os.listdir(resolved)) if resolved.exists() else None
 
-    def record_read(self, path: Path, content: str) -> None:
+    def record_read(self, path: Path, content: str | bytes) -> None:
         """Record the content delivered by a file tool, when audit is required."""
 
     def authorize_write(self, path: str | Path) -> Path:

@@ -399,7 +399,12 @@ class Toolkit:
 
         self._memory.check_layout()
         for declaration in iter_tools(common):
-            if declaration.name in {"read_text_file", "list_dir"}:
+            if (
+                declaration.name == "read_image_file"
+                and not self._memory.binary_contents
+            ):
+                continue
+            if declaration.name in {"read_text_file", "read_image_file", "list_dir"}:
                 declaration = declaration.wrap(
                     description=declaration.description
                     + self._memory.file_tool_description

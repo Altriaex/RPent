@@ -58,7 +58,9 @@ from rpent.utils.logging import get_logger
 
 logger = get_logger("code_policy.toolkit")
 
-MEMORY_TOOLS = frozenset({"read_text_file", "write_text_file", "list_dir"})
+MEMORY_TOOLS = frozenset(
+    {"read_text_file", "read_image_file", "write_text_file", "list_dir"}
+)
 # Operator requests wait for a person, which can outlast a cell's time limit.
 OPERATOR_TOOLS = frozenset({"request_scene_reset", "request_operator_verdict"})
 FINISHED_ERROR = "Task already finished; no further python cells allowed"

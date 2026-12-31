@@ -359,10 +359,10 @@ def _estimate_tokens(text: str) -> int:
 
 
 def _read_file_key(call: ToolCallPart) -> str | None:
-    if call.tool_name != "read_text_file":
+    if call.tool_name not in {"read_text_file", "read_image_file"}:
         return None
     path = call.args_as_dict().get("path")
-    return str(path) if path else None
+    return f"{call.tool_name}:{path}" if path else None
 
 
 def _dedupe_leading_system_prompts(

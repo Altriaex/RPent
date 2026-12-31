@@ -20,6 +20,8 @@ import threading
 from typing import TYPE_CHECKING
 
 from rpent.tools.base import ToolResult, tool
+from rpent.tools.observation import MAX_IMAGE_BYTES, CameraMetadata
+from rpent.utils.image import infer_image_media_type, png_shape, read_image_shape
 from rpent.utils.logging import get_output_dir
 
 if TYPE_CHECKING:
@@ -57,6 +59,17 @@ class CommonTools:
             return ToolResult(data={"error": f"file not found: {resolved}"})
         if resolved.is_dir():
             return ToolResult(data={"error": f"is a directory: {resolved}"})
+        try:
+            relative = resolved.relative_to(memory.root).as_posix()
+        except ValueError:
+            relative = None
+        if relative is not None and relative in memory.binary_contents:
+            return ToolResult(
+                data={
+                    "error": f"binary memory image; use read_image_file instead: {resolved}"
+                }
+            )
+
         with self._file_lock:
             text = resolved.read_text(encoding="utf-8", errors="replace")
         content = text
@@ -67,6 +80,51 @@ class CommonTools:
         memory.record_read(resolved, content)
         return ToolResult(
             data={"path": str(resolved), "size": len(text), "content": content}
+        )
+
+    @tool(readonly=True)
+    def read_image_file(self, path: str) -> ToolResult:
+        """View a listed memory image for positioning and camera guidance.
+
+        Args:
+            path: Absolute or repo-relative path to a listed memory image.
+        """
+        memory = self._file_memory
+        resolved = memory.authorize_read(path)
+        if not resolved.exists():
+            return ToolResult(data={"error": f"file not found: {resolved}"})
+        if resolved.is_dir():
+            return ToolResult(data={"error": f"is a directory: {resolved}"})
+
+        # Use the verified snapshot so a second disk read cannot race a file change.
+        try:
+            raw = memory.binary_contents[resolved.relative_to(memory.root).as_posix()]
+        except (KeyError, ValueError) as exc:
+            raise PermissionError(f"not a selected memory image: {path}") from exc
+        if len(raw) > MAX_IMAGE_BYTES:
+            return ToolResult(
+                data={"error": f"image exceeds {MAX_IMAGE_BYTES} bytes: {resolved}"}
+            )
+
+        # Unknown headers default to PNG in the MIME helper, so require its IHDR.
+        media_type = infer_image_media_type(raw)
+        shape = png_shape(raw) if media_type == "image/png" else read_image_shape(raw)
+        if shape is None:
+            return ToolResult(
+                data={"error": f"invalid or unsupported image: {resolved}"}
+            )
+
+        memory.record_read(resolved, raw)
+        metadata = CameraMetadata(
+            camera=None,
+            step=None,
+            image_shape=shape,
+            media_type=media_type,
+            artifact=resolved.name,
+            description=f"Memory image: {resolved.name}",
+        )
+        return ToolResult.from_images(
+            {"path": str(resolved), "size": len(raw)}, [(raw, metadata)]
         )
 
     @tool(readonly=True, uncertain_on_error=True)

@@ -32,9 +32,14 @@ RUNTIME = (
     "`MEMORY.md`, `_internal/`, or other tasks."
 )
 
-INITIALIZATION_HEADER = """Call `view_env_state(step=0)` (`task_language`, `task_progress`, 3 camera views)
+_TEXT_HEADER = """Call `view_env_state(step=0)` (`task_language`, `task_progress`, 3 camera views)
 and read the listed memory files via `read_text_file` as strategy priors; re-ground
 all coordinates in this kitchen."""
+
+INITIALIZATION_HEADER = """Call `view_env_state(step=0)` (`task_language`, `task_progress`, 3 camera views).
+First read the listed text files with `read_text_file` for strategy. Then use
+`read_image_file` as needed to check the listed `.png` files for base positions
+and camera views. Re-ground all coordinates in this kitchen."""
 
 _DEFAULT_MEMORY_FILES = (
     "- {{memory_dir}}/task-specific/{{task_name}}_s0.json\n"
@@ -83,26 +88,29 @@ USER_MODE = (
 )
 
 
-def _memory_file_list(variables: Mapping[str, object] | None) -> str:
+def _initialization(variables: Mapping[str, object] | None) -> str:
+    header = _TEXT_HEADER
+    files = _DEFAULT_MEMORY_FILES
     if (
         variables is not None
         and variables.get("memory_dir")
         and variables.get("task_name")
     ):
         selection = memory_from_variables(variables)
-        return "\n".join(f"- {selection.root / name}" for name in selection.selected)
-    return _DEFAULT_MEMORY_FILES
+        if selection.binary_contents:
+            header = INITIALIZATION_HEADER
+        files = "\n".join(f"- {selection.root / name}" for name in selection.selected)
+    return f"{header}\n\nAvailable memory files:\n{files}"
 
 
 def system_prompt(
     variables: Mapping[str, object] | None = None,
 ) -> dict[str, PromptNode]:
     """Build the RoboCasa evaluation system prompt."""
-    initialization = f"{INITIALIZATION_HEADER}\n\nAvailable memory files:\n{_memory_file_list(variables)}"
     return shared_evaluate.system_prompt(
         role=ROLE,
         runtime=RUNTIME,
-        initialization=initialization,
+        initialization=_initialization(variables),
         perception=PERCEPTION,
         action=ACTION,
         recovery=RECOVERY,
