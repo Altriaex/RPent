@@ -54,6 +54,13 @@ PERCEPTION = """Kitchen `xy` spans `0-6 m` (counters `z ≈ 0.9 m`), arm reach `
   (`z_min=0.85, z_max=0.95` for counters).
 - `wrist`: close-range (`< 20 cm`) refinement.
 - `navview`: floor clearance (`query_world_map(camera="navview", z_min=0.0, z_max=0.12)`).
+- Before starting `rldx_skill` or `rldx_arm`, or after VLA failure (see recovery),
+  call `propose_vla_pose(point_yx, interaction_type)` only if the interaction target
+  is visible in the current `agentview`. If it is not visible, start `rldx_skill`
+  directly from the current pose. Never move the base just to get pixel coordinates.
+  For a visible target, default to ID 0 (stay).
+  Re-point a missed red dot and move to a clear candidate only for occlusion,
+  obvious misalignment, excessive closeness, or a better pose supported by memory.
 Re-localize after every `navigate_to` or `move_base` because base motion shifts the arm frame."""
 
 ACTION = """- Base (`navigate_to`, `move_base`): beyond `~0.8 m` reach, drive with

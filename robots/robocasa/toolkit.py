@@ -103,11 +103,12 @@ class RoboCasaToolkit(Toolkit):
     def _register_robocasa_tools(self) -> None:
         self.add_tools(iter_tools(self._primitives))
         for definition in iter_tools(robocasa_tools):
-            handler = (
-                definition
-                if definition.name == "finish"
-                else partial(definition, state=self._state)
-            )
+            if definition.name == "finish":
+                handler = definition
+            elif definition.name == "propose_vla_pose":
+                handler = partial(definition, state=self._state, memory=self._memory)
+            else:
+                handler = partial(definition, state=self._state)
             self.add_tool(
                 definition.with_handler(handler), replace=definition.name == "finish"
             )

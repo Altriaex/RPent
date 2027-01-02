@@ -23,32 +23,46 @@ state automatically through :meth:`RoboCasaToolkit.get_env_state`.
 
 from __future__ import annotations
 
+import zlib
 from pathlib import Path
 from typing import Annotated, Literal
+from zipfile import BadZipFile
 
 import numpy as np
 from pydantic import Field
 
+from robots.robocasa.memory import RoboCasaMemoryManager
+from robots.robocasa.pose_proposal import (
+    PHYSICAL_INTERACTION_CLASSES,
+    InteractionType,
+    build_occupancy_and_candidates,
+    render_red_dot_png,
+    target_seed,
+)
 from robots.robocasa.primitives import RoboCasaPrimitives
+from rpent.memory import MemoryManager
 from rpent.session import EnvState, StepRecord
+from rpent.spatial.orientation import to_wxyz, yaw_from_quat_wxyz
 from rpent.tools import ToolResult
 from rpent.tools.base import tool
-from rpent.tools.observation import recorded_image
+from rpent.tools.observation import MAX_IMAGE_BYTES, CameraMetadata, recorded_image
 from rpent.tools.world_coordinates import validate_world_map
+from rpent.utils.image import png_shape
 
 # ---- state persistence (dump_state writes through the run's EnvState) ----
 
-# Heavy npy artifacts pruned after the ``_keep_heavy`` window elapses (the
-# agent localizes from the latest frame; old world/depth maps are dead weight
-# that once filled the 100GB root and deadlocked everything).
-_HEAVY_ARTIFACTS = (
+# Offline geometry uses the two world maps immediately before each VLA call.
+_NON_VLA_HEAVY_ARTIFACTS = (
     "agentview_depth.npz",
-    "agentview_world.npz",
     "wrist_depth.npz",
     "wrist_world.npz",
     "agentview_world_high.npz",
+)
+_VLA_PRESERVED_WORLD_ARTIFACTS = (
+    "agentview_world.npz",
     "navview_world.npz",
 )
+_VLA_ACTIONS = {"rldx_skill", "rldx_arm"}
 
 # Artifact base names exposed to the agent for each camera (high-res first).
 _CAMERA_IMAGE_ARTIFACTS = {
@@ -96,9 +110,14 @@ def dump_state(
         },
     ) as step_idx:
         _save_observation_artifacts(primitives, env_state, step_idx)
-        env_state.prune_artifacts(
-            _HEAVY_ARTIFACTS, step=step_idx, keep_last=primitives._keep_heavy
-        )
+        keep_last = primitives._keep_heavy
+        old = step_idx - keep_last
+        if old >= 0:
+            names = _NON_VLA_HEAVY_ARTIFACTS
+            following = env_state.get(old + 1).command if old + 1 <= step_idx else None
+            if (following or {}).get("action") not in _VLA_ACTIONS:
+                names += _VLA_PRESERVED_WORLD_ARTIFACTS
+            env_state.prune_artifacts(names, step=step_idx, keep_last=keep_last)
     return env_state.get(step_idx)
 
 
@@ -156,6 +175,171 @@ def _save_observation_artifacts(
 
 
 # ---- tool handlers (perception tools read the recorded EnvState) ----
+
+
+def _attach_memory_images(
+    memory: MemoryManager | None,
+    interaction_type: InteractionType,
+    images: list[tuple[bytes, CameraMetadata]],
+) -> list[str]:
+    """Authorize both local images before recording either as read."""
+    if not isinstance(memory, RoboCasaMemoryManager) or memory.selection.profile != "local":
+        return []
+    names = [f"global/{interaction_type}_{kind}.png" for kind in ("workspace", "views")]
+    if not all(name in memory.selection.selected for name in names):
+        return []
+
+    # Return the authorized snapshot bytes, never a second read from disk.
+    pair = []
+    for name in names:
+        path = memory.root / name
+        resolved = memory.authorize_read(path)
+        if resolved != path:
+            raise PermissionError(f"Memory image path changed: {name}")
+        raw = memory.binary_contents[name]
+        shape = png_shape(raw)
+        if shape is None or len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError(f"Expected a PNG up to {MAX_IMAGE_BYTES} bytes: {name}")
+        metadata = CameraMetadata(
+            camera=None,
+            step=None,
+            image_shape=shape,
+            artifact=resolved.name,
+            description=f"Empirical memory ({interaction_type}): {resolved.name}",
+        )
+        pair.append((resolved, raw, metadata))
+
+    for resolved, raw, metadata in pair:
+        memory.record_read(resolved, raw)
+        images.append((raw, metadata))
+    return names
+
+
+@tool(readonly=True, exclude=("state", "memory"))
+def propose_vla_pose(
+    point_yx: Annotated[
+        list[Annotated[int, Field(strict=True, ge=0, le=1000)]],
+        Field(min_length=2, max_length=2),
+    ],
+    interaction_type: InteractionType,
+    *,
+    state: EnvState,
+    memory: MemoryManager | None = None,
+) -> ToolResult:
+    """Check a target and compare base poses without moving. ID 0 stays put.
+
+    Inspect the red dot and the 4 m map. For a move use navigate_to(xy=world_xy,
+    tol=0.10) and align to world_yaw_rad. Target +ty is left. Relative offsets
+    use forward, right (+lateral), and CCW turn, not velocity commands.
+
+    Args:
+        point_yx: Latest agentview target [y down, x right], each 0..1000.
+        interaction_type: Physical interaction for matching empirical memory.
+    """
+    if interaction_type not in PHYSICAL_INTERACTION_CLASSES:
+        return ToolResult(data={"error": f"Unknown interaction type: {interaction_type}"})
+    records = state.records()
+    if not records:
+        return ToolResult(data={"error": "No recorded agentview available yet."})
+    latest = records[-1]
+    step = latest.step_idx
+
+    # Use one observation for both the red dot and the aligned depth patch.
+    try:
+        red, shape = render_red_dot_png(state.load_bytes("agentview.png", step=step), point_yx)
+        agent = state.load("agentview_world.npz", step=step)
+        validate_world_map(state, latest, "agentview.png", agent)
+        seed = target_seed(agent, point_yx)
+        nav = None
+        if "navview_world.npz" in latest.artifacts:
+            nav = state.load("navview_world.npz", step=step)
+        base = np.asarray(latest.state["robot0_base_pos"][:2], dtype=float)
+        yaw = yaw_from_quat_wxyz(to_wxyz(latest.state["robot0_base_quat"], "xyzw"))
+    except (OSError, ValueError) as exc:
+        return ToolResult(data={"step": step, "error": str(exc)})
+    if yaw is None or not np.isfinite(base).all():
+        return ToolResult(data={"step": step, "error": "Invalid horizontal base pose."})
+
+    # Include the reset observation but never import a previous episode's map.
+    start = next(
+        (i for i in reversed(range(len(records))) if (records[i].command or {}).get("action") == "reset"),
+        0,
+    )
+    records = records[start:]
+    history_nav_worlds = []
+    visited_base_xy = []
+    failed = []
+    for index, rec in enumerate(records):
+        try:
+            rec_base_xy = np.asarray(rec.state["robot0_base_pos"][:2], dtype=float)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if rec_base_xy.shape != (2,) or not np.isfinite(rec_base_xy).all():
+            continue
+        visited_base_xy.append(rec_base_xy)
+        if rec.step_idx >= step:
+            continue
+
+        # A pruned or unreadable frame still contributes its recorded footprint.
+        if "navview_world.npz" in rec.artifacts:
+            try:
+                world = state.load("navview_world.npz", step=rec.step_idx)
+            except (OSError, EOFError, KeyError, ValueError, BadZipFile, zlib.error):
+                pass
+            else:
+                if world.ndim == 3 and world.shape[2] == 3 and world.dtype.kind in "fiu":
+                    history_nav_worlds.append((world, rec_base_xy))
+
+        # Each VLA action belongs to the post-step record. Mark its starting position.
+        after = records[index + 1]
+        if (after.command or {}).get("action") not in _VLA_ACTIONS:
+            continue
+        result = after.result or {}
+        unchanged = rec.extras.get("task_progress") == after.extras.get("task_progress")
+        no_contact = not (
+            result.get("grasp_contact")
+            or result.get("grasp_detected")
+            or result.get("grasped")
+        )
+        if no_contact and unchanged and not after.extras.get("success"):
+            failed.append(rec_base_xy.tolist())
+
+    candidates, topdown, map_shape = build_occupancy_and_candidates(
+        agent_world=agent,
+        nav_world=nav,
+        seed_xyz=seed,
+        base_xy=base,
+        base_yaw=yaw,
+        failed_vla_xy=failed,
+        history_nav_worlds=history_nav_worlds,
+        visited_base_xy=visited_base_xy,
+    )
+    images = [
+        (red, CameraMetadata("agentview", step, shape, description="Red-dot target check (agentview)")),
+        (
+            topdown,
+            CameraMetadata(
+                None, step, map_shape, description="Top-down 4m occupancy & pose candidates (SEED-centered)"
+            ),
+        ),
+    ]
+    attached = _attach_memory_images(memory, interaction_type, images)
+    current = candidates[0]
+    return ToolResult.from_images(
+        {
+            "step": step,
+            "seed_world_xyz": seed.tolist(),
+            "current_base": {"world_xy": base.tolist(), "world_yaw_rad": yaw},
+            "target_base": {
+                "tx": current["expected_target_base_tx"],
+                "ty": current["expected_target_base_ty"],
+                "tz": float(seed[2]),
+            },
+            "candidates": candidates,
+            "attached_memory_images": attached,
+        },
+        images,
+    )
 
 
 @tool(readonly=True, exclude=("state",))
